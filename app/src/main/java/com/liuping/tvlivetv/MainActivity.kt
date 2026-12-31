@@ -33,7 +33,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var session: GeckoSession
 
     private var currentIndex = 0
-    private var pageUrl: String = ""
+    private var mainPageLoading = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -80,8 +80,9 @@ class MainActivity : AppCompatActivity() {
 
         session.progressDelegate = object : GeckoSession.ProgressDelegate {
             override fun onPageStart(session: GeckoSession, url: String) {
-                pageUrl = url
-                if (!pageUrl.startsWith("http")) return
+                // javascript: 注入也会触发 PageStart，不能覆盖主页面状态。
+                if (!url.startsWith("http")) return
+                mainPageLoading = true
                 binding.loadingOverlay.visibility = View.VISIBLE
                 binding.progress.visibility = View.VISIBLE
                 binding.errorText.visibility = View.GONE
@@ -89,13 +90,14 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onProgressChange(session: GeckoSession, progress: Int) {
-                if (pageUrl.startsWith("http") && progress >= 80) {
+                if (mainPageLoading && progress >= 80) {
                     binding.progress.visibility = View.GONE
                 }
             }
 
             override fun onPageStop(session: GeckoSession, success: Boolean) {
-                if (!pageUrl.startsWith("http")) return
+                if (!mainPageLoading) return
+                mainPageLoading = false
                 binding.progress.visibility = View.GONE
                 if (!success) {
                     showError(getString(R.string.error_page_load, getString(R.string.error_network)))
@@ -199,8 +201,15 @@ class MainActivity : AppCompatActivity() {
             focusPlayer()
         }
 
-        pageUrl = ""
+        mainPageLoading = true
         session.loadUri("https://tv.cctv.com/live/${channel.id}/")
+
+        // 兜底：无论页面状态回调是否异常，加载遮罩最多保留 15 秒。
+        binding.root.postDelayed({
+            if (!isFinishing && !isDestroyed) {
+                binding.loadingOverlay.visibility = View.GONE
+            }
+        }, 15_000L)
     }
 
     private fun injectPlayerScript() {
