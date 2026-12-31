@@ -1,40 +1,39 @@
 package com.liuping.tvlivetv
 
-import android.annotation.SuppressLint
-import android.graphics.Bitmap
-import android.graphics.Color
+import android.net.Uri
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
-import android.webkit.CookieManager
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceError
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.liuping.tvlivetv.data.ChannelRepository
 import com.liuping.tvlivetv.databinding.ActivityMainBinding
 import com.liuping.tvlivetv.ui.ChannelAdapter
+import org.mozilla.geckoview.AllowOrDeny
+import org.mozilla.geckoview.GeckoResult
+import org.mozilla.geckoview.GeckoRuntime
+import org.mozilla.geckoview.GeckoRuntimeSettings
+import org.mozilla.geckoview.GeckoSession
+import org.mozilla.geckoview.GeckoSessionSettings
+import org.mozilla.geckoview.GeckoView
 
 /**
- * 使用 WebView 加载 CCTV 官方直播页。
+ * 使用 GeckoView（Firefox 同款引擎）加载 CCTV 官方直播页。
  *
- * 原因：CCTV 的 cdrm/udrm 视频流视频部分经过私有 DRM 加扰，
- * 标准 ExoPlayer/HLS 只能解出明文 AAC 音频，视频会花屏。
- * 官方页面自带的 WASM 播放器负责解密，所以这里直接复用官方播放器，
- * 再用 CSS 将其扩展为全屏，外层保留原生频道列表和遥控器交互。
+ * 设备是 Android 6 + 系统 WebView 56，缺少 WebAssembly，官方播放器会拒绝播放；
+ * GeckoView 自带现代 JS/WASM/MSE 引擎，可以正常解密 cdrm 视频。
+ * 外层保留原生频道列表、遥控器切台和状态提示。
  */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var adapter: ChannelAdapter
+    private lateinit var session: GeckoSession
+
     private var currentIndex = 0
+    private var pageUrl: String = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -55,9 +54,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.errorText.setOnClickListener { retryCurrent() }
-        setupWebView()
+        setupGeckoView()
         showPanel()
-        binding.webView.requestFocus()
+        binding.geckoView.requestFocus()
 
         selectChannel(0)
         binding.root.postDelayed({
@@ -67,102 +66,117 @@ class MainActivity : AppCompatActivity() {
         }, 4_000L)
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun setupWebView() {
-        val web = binding.webView
-        web.setBackgroundColor(Color.BLACK)
-        web.isVerticalScrollBarEnabled = false
-        web.isHorizontalScrollBarEnabled = false
-        web.overScrollMode = View.OVER_SCROLL_NEVER
-
-        val defaultUa = WebSettings.getDefaultUserAgent(this)
-        val chromeToken = Regex("Chrome/[0-9.]+")
-            .find(defaultUa)?.value ?: "Chrome/120.0.0.0"
-        val desktopUa =
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) $chromeToken Safari/537.36"
-
-        web.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            databaseEnabled = true
-            mediaPlaybackRequiresUserGesture = false
-            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            userAgentString = desktopUa
-            cacheMode = WebSettings.LOAD_DEFAULT
-            useWideViewPort = true
-            loadWithOverviewMode = true
-            loadsImagesAutomatically = true
-            allowFileAccess = false
-            allowContentAccess = false
-            javaScriptCanOpenWindowsAutomatically = false
-            setSupportZoom(false)
-            builtInZoomControls = false
-            displayZoomControls = false
+    private fun setupGeckoView() {
+        val settings = GeckoSessionSettings().apply {
+            allowJavascript = true
+            userAgentMode = GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+            userAgentOverride = DESKTOP_UA
+            viewportMode = GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
+            displayMode = GeckoSessionSettings.DISPLAY_MODE_FULLSCREEN
+            suspendMediaWhenInactive = true
         }
 
-        CookieManager.getInstance().apply {
-            setAcceptCookie(true)
-            setAcceptThirdPartyCookies(web, true)
-        }
+        session = GeckoSession(settings)
 
-        web.webViewClient = object : WebViewClient() {
-            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+        session.progressDelegate = object : GeckoSession.ProgressDelegate {
+            override fun onPageStart(session: GeckoSession, url: String?) {
+                pageUrl = url.orEmpty()
+                if (!pageUrl.startsWith("http")) return
                 binding.progress.visibility = View.VISIBLE
                 binding.errorText.visibility = View.GONE
                 binding.statusText.text = getString(R.string.status_connecting)
             }
 
-            override fun onPageFinished(view: WebView?, url: String?) {
-                binding.progress.visibility = View.GONE
-                binding.statusText.text = getString(R.string.status_live)
-                injectPlayerScript()
-                binding.webView.postDelayed({ injectPlayerScript() }, 1_000L)
-                binding.webView.postDelayed({ injectPlayerScript() }, 3_000L)
-            }
-
-            override fun onReceivedError(
-                view: WebView?,
-                request: WebResourceRequest?,
-                error: WebResourceError?
-            ) {
-                if (request?.isForMainFrame == true) {
-                    showError(
-                        getString(
-                            R.string.error_page_load,
-                            error?.description?.toString().orEmpty()
-                        )
-                    )
-                }
-            }
-
-            override fun onReceivedHttpError(
-                view: WebView?,
-                request: WebResourceRequest?,
-                errorResponse: WebResourceResponse?
-            ) {
-                val code = errorResponse?.statusCode ?: 0
-                if (request?.isForMainFrame == true && code >= 400) {
-                    showError(getString(R.string.error_page_load, "HTTP $code"))
-                }
-            }
-
-            override fun shouldOverrideUrlLoading(
-                view: WebView?,
-                request: WebResourceRequest?
-            ): Boolean {
-                val url = request?.url?.toString() ?: return false
-                return !url.startsWith("http://") && !url.startsWith("https://")
-            }
-        }
-
-        web.webChromeClient = object : WebChromeClient() {
-            override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                if (newProgress >= 80) {
+            override fun onProgressChange(session: GeckoSession, progress: Int) {
+                if (pageUrl.startsWith("http") && progress >= 80) {
                     binding.progress.visibility = View.GONE
                 }
             }
+
+            override fun onPageStop(session: GeckoSession, success: Boolean) {
+                if (!pageUrl.startsWith("http")) return
+                binding.progress.visibility = View.GONE
+                if (!success) {
+                    showError(getString(R.string.error_page_load, getString(R.string.error_network)))
+                    return
+                }
+                binding.statusText.text = getString(R.string.status_live)
+                injectPlayerScript()
+                binding.geckoView.postDelayed({ injectPlayerScript() }, 1_000L)
+                binding.geckoView.postDelayed({ injectPlayerScript() }, 3_000L)
+            }
         }
+
+        session.navigationDelegate = object : GeckoSession.NavigationDelegate {
+            override fun onLoadRequest(
+                session: GeckoSession,
+                request: GeckoSession.NavigationDelegate.LoadRequest
+            ): GeckoResult<AllowOrDeny> {
+                val uri = request.uri.orEmpty()
+                return if (
+                    uri.startsWith("http://") ||
+                    uri.startsWith("https://") ||
+                    uri.startsWith("javascript:") ||
+                    uri.startsWith("about:") ||
+                    uri.startsWith("data:")
+                ) {
+                    GeckoResult.allow()
+                } else {
+                    GeckoResult.deny()
+                }
+            }
+        }
+
+        session.contentDelegate = object : GeckoSession.ContentDelegate {
+            override fun onFirstContentfulPaint(session: GeckoSession) {
+                injectPlayerScript()
+            }
+
+            override fun onCrash(session: GeckoSession) {
+                showError(getString(R.string.error_browser_crash))
+            }
+
+            override fun onKill(session: GeckoSession) {
+                showError(getString(R.string.error_browser_kill))
+            }
+        }
+
+        session.permissionDelegate = object : GeckoSession.PermissionDelegate {
+            override fun onContentPermissionRequest(
+                session: GeckoSession,
+                perm: GeckoSession.PermissionDelegate.ContentPermission
+            ): GeckoResult<Int> {
+                val value = when (perm.permission) {
+                    GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_AUDIBLE,
+                    GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_INAUDIBLE,
+                    GeckoSession.PermissionDelegate.PERMISSION_MEDIA_KEY_SYSTEM_ACCESS ->
+                        GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW
+
+                    else -> GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY
+                }
+                return GeckoResult.fromValue(value)
+            }
+        }
+
+        val rt = runtime ?: GeckoRuntime.create(
+            applicationContext,
+            GeckoRuntimeSettings.Builder()
+                .javaScriptEnabled(true)
+                .consoleOutput(false)
+                .remoteDebuggingEnabled(false)
+                .build()
+        ).also { runtime = it }
+
+        session.open(rt)
+
+        // TextureView 后端可以把网页渲染在普通 View 层里，
+        // 避免 SurfaceView 盖住原生频道列表。
+        try {
+            binding.geckoView.setViewBackend(GeckoView.BACKEND_TEXTURE_VIEW)
+        } catch (_: Throwable) {
+            // 不支持时退回默认后端；频道列表仍通过 WebView 缩进规避遮挡。
+        }
+        binding.geckoView.setSession(session)
     }
 
     private fun selectChannel(index: Int) {
@@ -181,25 +195,38 @@ class MainActivity : AppCompatActivity() {
             focusPlayer()
         }
 
-        binding.webView.stopLoading()
-        binding.webView.loadUrl("https://tv.cctv.com/live/${channel.id}/")
+        pageUrl = ""
+        session.loadUri("https://tv.cctv.com/live/${channel.id}/")
     }
 
     private fun injectPlayerScript() {
         if (isFinishing || isDestroyed) return
-        binding.webView.evaluateJavascript(JS_PLAYER, null)
+        loadJs(JS_PLAYER)
+    }
+
+    private fun loadJs(script: String) {
+        if (isFinishing || isDestroyed) return
+        val uri = "javascript:" + Uri.encode(script)
+        session.load(
+            GeckoSession.Loader()
+                .uri(uri)
+                .flags(
+                    GeckoSession.LOAD_FLAGS_REPLACE_HISTORY or
+                        GeckoSession.LOAD_FLAGS_BYPASS_CLASSIFIER
+                )
+        )
     }
 
     private fun togglePlayPause() {
-        binding.webView.evaluateJavascript(JS_TOGGLE_PLAY, null)
+        loadJs(JS_TOGGLE_PLAY)
     }
 
     private fun play() {
-        binding.webView.evaluateJavascript(JS_PLAY, null)
+        loadJs(JS_PLAY)
     }
 
     private fun pause() {
-        binding.webView.evaluateJavascript(JS_PAUSE, null)
+        loadJs(JS_PAUSE)
     }
 
     private fun showError(message: String) {
@@ -207,7 +234,6 @@ class MainActivity : AppCompatActivity() {
         binding.statusText.text = getString(R.string.status_error)
         binding.errorText.text = message
         binding.errorText.visibility = View.VISIBLE
-        binding.webView.stopLoading()
     }
 
     private fun retryCurrent() {
@@ -235,32 +261,31 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun focusPlayer() {
-        binding.webView.requestFocus()
+        binding.geckoView.requestFocus()
         binding.sidePanel.visibility = View.GONE
-        setWebViewInset(0)
+        setGeckoViewInset(0)
     }
 
     private fun showPanel() {
         binding.sidePanel.visibility = View.VISIBLE
         binding.sidePanel.alpha = 1f
-        setWebViewInset(dp(280))
+        setGeckoViewInset(dp(280))
     }
 
     private fun hidePanel() {
         if (binding.channelList.hasFocus()) return
         binding.sidePanel.visibility = View.GONE
-        setWebViewInset(0)
+        setGeckoViewInset(0)
     }
 
     /**
-     * 部分 Android TV 的 WebView 视频层会盖住同级原生 View，
-     * 因此频道列表显示时把 WebView 缩到右侧，而不是直接叠加。
+     * 频道列表显示时把 GeckoView 缩到右侧，避免视频层和原生控件互相遮挡。
      */
-    private fun setWebViewInset(insetPx: Int) {
-        val lp = binding.webView.layoutParams
+    private fun setGeckoViewInset(insetPx: Int) {
+        val lp = binding.geckoView.layoutParams
         if (lp is ViewGroup.MarginLayoutParams) {
             lp.marginStart = insetPx
-            binding.webView.layoutParams = lp
+            binding.geckoView.layoutParams = lp
         }
     }
 
@@ -332,23 +357,35 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        binding.webView.onResume()
-        binding.webView.postDelayed({ injectPlayerScript() }, 300L)
+        session.setActive(true)
+        session.setFocused(true)
+        binding.geckoView.requestFocus()
+        binding.geckoView.postDelayed({ injectPlayerScript() }, 300L)
     }
 
     override fun onPause() {
-        binding.webView.onPause()
+        session.setActive(false)
+        session.setFocused(false)
         super.onPause()
     }
 
     override fun onDestroy() {
-        binding.webView.stopLoading()
-        binding.webView.loadUrl("about:blank")
-        binding.webView.destroy()
+        if (::session.isInitialized) {
+            try {
+                binding.geckoView.releaseSession()
+                session.close()
+            } catch (_: Throwable) {
+            }
+        }
         super.onDestroy()
     }
 
     companion object {
+        private var runtime: GeckoRuntime? = null
+
+        private const val DESKTOP_UA =
+            "Mozilla/5.0 (X11; Linux x86_64; rv:143.0) Gecko/20100101 Firefox/143.0"
+
         /**
          * 把官方播放器扩展为全屏：
          * 对 #player 的每一级祖先，隐藏同级的其他元素，只保留播放器链路；
