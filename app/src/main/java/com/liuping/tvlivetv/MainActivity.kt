@@ -79,8 +79,8 @@ class MainActivity : AppCompatActivity() {
         session = GeckoSession(settings)
 
         session.progressDelegate = object : GeckoSession.ProgressDelegate {
-            override fun onPageStart(session: GeckoSession, url: String?) {
-                pageUrl = url.orEmpty()
+            override fun onPageStart(session: GeckoSession, url: String) {
+                pageUrl = url
                 if (!pageUrl.startsWith("http")) return
                 binding.progress.visibility = View.VISIBLE
                 binding.errorText.visibility = View.GONE
