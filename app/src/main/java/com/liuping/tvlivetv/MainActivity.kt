@@ -82,6 +82,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageStart(session: GeckoSession, url: String) {
                 pageUrl = url
                 if (!pageUrl.startsWith("http")) return
+                binding.loadingOverlay.visibility = View.VISIBLE
                 binding.progress.visibility = View.VISIBLE
                 binding.errorText.visibility = View.GONE
                 binding.statusText.text = getString(R.string.status_connecting)
@@ -104,6 +105,11 @@ class MainActivity : AppCompatActivity() {
                 injectPlayerScript()
                 binding.geckoView.postDelayed({ injectPlayerScript() }, 1_000L)
                 binding.geckoView.postDelayed({ injectPlayerScript() }, 3_000L)
+                binding.geckoView.postDelayed({
+                    if (!isFinishing && !isDestroyed) {
+                        binding.loadingOverlay.visibility = View.GONE
+                    }
+                }, 800L)
             }
         }
 
@@ -190,6 +196,7 @@ class MainActivity : AppCompatActivity() {
         binding.statusText.text = getString(R.string.status_connecting)
         binding.errorText.visibility = View.GONE
         binding.progress.visibility = View.VISIBLE
+        binding.loadingOverlay.visibility = View.VISIBLE
 
         if (binding.channelList.hasFocus()) {
             focusPlayer()
@@ -231,6 +238,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showError(message: String) {
         binding.progress.visibility = View.GONE
+        binding.loadingOverlay.visibility = View.VISIBLE
         binding.statusText.text = getString(R.string.status_error)
         binding.errorText.text = message
         binding.errorText.visibility = View.VISIBLE
@@ -397,7 +405,8 @@ class MainActivity : AppCompatActivity() {
   window.__tvLiveFull = true;
 
   var style = document.createElement('style');
-  style.textContent = 'html,body{margin:0!important;padding:0!important;background:#000!important;overflow:hidden!important;}';
+  style.textContent = 'html,body{margin:0!important;padding:0!important;background:#000!important;overflow:hidden!important;}'
+    + '#player [id^="control_bar_"],#player [id^="timeshift_bar_"],#player [id^="timeshiftbtn_"],#player [id^="player_progress_"],#player [id^="player_sound_btn_"],#player [id^="player_fullscreen_"],#player [id^="player_pagefullscreen_"],#player .control_bar{display:none!important;}';
   document.documentElement.appendChild(style);
 
   function apply() {
