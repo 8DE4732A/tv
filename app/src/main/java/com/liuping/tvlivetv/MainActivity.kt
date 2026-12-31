@@ -170,18 +170,15 @@ class MainActivity : AppCompatActivity() {
                 .javaScriptEnabled(true)
                 .consoleOutput(false)
                 .remoteDebuggingEnabled(false)
+                .fissionEnabled(false)
+                .extensionsProcessEnabled(false)
                 .build()
         ).also { runtime = it }
 
         session.open(rt)
 
-        // TextureView 后端可以把网页渲染在普通 View 层里，
-        // 避免 SurfaceView 盖住原生频道列表。
-        try {
-            binding.geckoView.setViewBackend(GeckoView.BACKEND_TEXTURE_VIEW)
-        } catch (_: Throwable) {
-            // 不支持时退回默认后端；频道列表仍通过 WebView 缩进规避遮挡。
-        }
+        // SurfaceView 后端比 TextureView 少一次 GPU 合成，在老电视盒子上更流畅。
+        binding.geckoView.setViewBackend(GeckoView.BACKEND_SURFACE_VIEW)
         binding.geckoView.setSession(session)
     }
 
@@ -414,7 +411,7 @@ class MainActivity : AppCompatActivity() {
       || document.querySelector('.video_flash')
       || document.querySelector('#video')
       || document.querySelector('video');
-    if (!player) return;
+    if (!player) return false;
 
     var node = player;
     while (node && node.parentElement && node !== document.body) {
@@ -457,10 +454,55 @@ class MainActivity : AppCompatActivity() {
       canvases[k].style.setProperty('width', '100%', 'important');
       canvases[k].style.setProperty('height', '100%', 'important');
     }
+    return true;
+  }
+
+  function cleanup() {
+    var player = document.getElementById('player')
+      || document.querySelector('.video_flash')
+      || document.querySelector('#video')
+      || document.querySelector('video');
+    if (!player) return;
+
+    // 删除播放器链路之外的兄弟节点，保留 <script>/<style>。
+    var node = player;
+    while (node && node.parentElement && node !== document.body) {
+      var parent = node.parentElement;
+      var kids = Array.prototype.slice.call(parent.children);
+      for (var i = 0; i < kids.length; i++) {
+        var sib = kids[i];
+        if (sib !== node && sib.tagName !== 'SCRIPT' && sib.tagName !== 'STYLE') {
+          try { sib.remove(); } catch (e) {}
+        }
+      }
+      node = parent;
+    }
+
+    // 再清理页面其它无关区域，避免保留大量无用的 DOM 和 iframe。
+    var extras = document.querySelectorAll(
+      'iframe, .column_wrapper, .video_right, .video_btnBar, .floatNav, .footer, .vspace, header, .tvCCTV_nav'
+    );
+    for (var j = 0; j < extras.length; j++) {
+      var el = extras[j];
+      if (!el.contains(player) && !player.contains(el)) {
+        try { el.remove(); } catch (e) {}
+      }
+    }
   }
 
   apply();
-  setInterval(apply, 1000);
+  var tries = 0;
+  var found = 0;
+  var timer = setInterval(function() {
+    tries++;
+    if (apply()) found++;
+    if (found >= 4) {
+      clearInterval(timer);
+      setTimeout(cleanup, 4000);
+    } else if (tries >= 40) {
+      clearInterval(timer);
+    }
+  }, 1000);
 })();
 """
 
